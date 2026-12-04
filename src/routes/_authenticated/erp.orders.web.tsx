@@ -36,6 +36,7 @@ import { fireOrderSmsMany } from "@/lib/erp/sms/notify";
 import { IncompleteOrdersTable } from "@/components/erp/orders/incomplete-orders-table";
 import { useAbandonedCartCount } from "@/hooks/erp/use-abandoned-carts-query";
 import { applyBrandScope } from "@/lib/erp/apply-brand-scope";
+import { statusBadge } from "@/lib/erp/orders";
 import { WebOrdersFilterBar, computeDateRange, type SortKey, type DatePreset } from "@/components/erp/orders/web-orders-filter-bar";
 import { WebBulkActionBar, type WebStatusKey } from "@/components/erp/orders/web-bulk-action-bar";
 import { PreorderConvertDialog } from "@/components/erp/orders/preorder-convert-dialog";
@@ -109,6 +110,164 @@ const STATUS_TABS: { key: WebStatus | "all"; label: string; color: string }[] = 
   { key: "cancelled", label: "Cancel", color: "bg-zinc-200 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300" },
   { key: "all", label: "All", color: "bg-slate-100 text-slate-800 dark:bg-slate-800 dark:text-slate-200" },
 ];
+
+/** Where a campaign's orders are after confirmation, grouped by order status. */
+const CAMPAIGN_STAGES: { key: string; label: string; statuses: string[]; tone: string }[] = [
+  { key: "pending", label: "কনফার্মের অপেক্ষায়", statuses: ["new", "pre_order"], tone: "#64748b" },
+  { key: "packing", label: "প্যাকিং / পাঠানো বাকি", statuses: ["confirmed", "ready_to_pack", "packaging", "packed", "ready_to_ship"], tone: "#3b82f6" },
+  { key: "transit", label: "পথে আছে", statuses: ["shipped", "in_transit"], tone: "#f59e0b" },
+  { key: "delivered", label: "Delivered", statuses: ["delivered", "partial_delivered", "paid", "completed", "exchanged"], tone: "#10b981" },
+  { key: "return_transit", label: "Return পথে (pending)", statuses: ["pending_return", "return_in_transit", "exchange"], tone: "#f97316" },
+  { key: "returned", label: "Returned", statuses: ["returned", "partial_return", "paid_return", "unpaid_return"], tone: "#ef4444" },
+  { key: "hold", label: "On Hold", statuses: ["on_hold"], tone: "#eab308" },
+  { key: "cancelled", label: "Cancelled / Fake", statuses: ["cancelled", "fake"], tone: "#71717a" },
+];
+
+type CampaignStatsData = {
+  today: number;
+  todayValue: number;
+  yesterday: number;
+  total: number;
+  totalValue: number;
+  byWeb: Record<string, { n: number; value: number }>;
+  byStatus: Record<string, { n: number; value: number }>;
+  byStage: Record<string, { n: number; value: number }>;
+};
+
+function CampaignBreakdown({
+  data,
+  activeTab,
+  onTab,
+}: {
+  data: CampaignStatsData;
+  activeTab: string;
+  onTab: (k: string) => void;
+}) {
+  const tk = (n: number) => `৳${Math.round(n).toLocaleString("en-IN")}`;
+  const st = (k: string) => data.byStage[k] ?? { n: 0, value: 0 };
+  const delivered = st("delivered");
+  const returned = st("returned");
+  const returnTransit = st("return_transit");
+  const settled = delivered.n + returned.n;
+  const deliveryRate = settled > 0 ? Math.round((100 * delivered.n) / settled) : null;
+  const kpis = [
+    { label: "আজ", value: data.today, sub: tk(data.todayValue), strong: true },
+    { label: "গতকাল", value: data.yesterday },
+    { label: "মোট অর্ডার", value: data.total, sub: tk(data.totalValue) },
+    { label: "Delivered", value: delivered.n, sub: tk(delivered.value), tone: "text-emerald-700 dark:text-emerald-400" },
+    {
+      label: "Return (হয়েছে + পথে)",
+      value: returned.n + returnTransit.n,
+      sub: `${returned.n} returned · ${returnTransit.n} পথে`,
+      tone: "text-rose-700 dark:text-rose-400",
+    },
+    {
+      label: "Delivery rate",
+      value: deliveryRate == null ? "—" : `${deliveryRate}%`,
+      sub: settled ? `${settled}টা শেষ হওয়া অর্ডারে` : "এখনো কোনো অর্ডার শেষ হয়নি",
+    },
+  ];
+  const otherStatuses = Object.entries(data.byStatus).filter(
+    ([k]) => !CAMPAIGN_STAGES.some((g) => g.statuses.includes(k)),
+  );
+  return (
+    <div className="mt-3 space-y-3">
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+        {kpis.map((k) => (
+          <div
+            key={k.label}
+            className={cn("rounded-xl border bg-card px-3 py-2", k.strong && "border-violet-500/40")}
+          >
+            <div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+              {k.label}
+            </div>
+            <div
+              className={cn(
+                "font-bold tabular-nums",
+                k.strong ? "text-2xl text-violet-700" : "text-lg",
+                k.tone,
+              )}
+            >
+              {k.value}
+            </div>
+            {k.sub && <div className="text-[10px] tabular-nums text-muted-foreground">{k.sub}</div>}
+          </div>
+        ))}
+      </div>
+
+      {/* call / confirmation stage — same buckets as the tabs below, click to filter */}
+      <div>
+        <div className="mb-1.5 text-[11px] font-semibold text-muted-foreground">
+          কল / কনফার্মেশন (ক্লিক করলে নিচের লিস্ট ফিল্টার হবে)
+        </div>
+        <div className="flex flex-wrap gap-1.5">
+          {STATUS_TABS.filter((t) => t.key !== "all" && t.key !== "incomplete").map((t) => {
+            const v = data.byWeb[t.key] ?? { n: 0, value: 0 };
+            const on = activeTab === t.key;
+            return (
+              <button
+                key={t.key}
+                type="button"
+                onClick={() => onTab(t.key)}
+                title={tk(v.value)}
+                className={cn(
+                  "flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[12px] font-medium transition",
+                  on ? "border-violet-500 ring-2 ring-violet-500/20" : "border-transparent",
+                  v.n === 0 && !on && "opacity-50",
+                  t.color,
+                )}
+              >
+                {t.label}
+                <span className="font-bold tabular-nums">{v.n}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* delivery stage — where confirmed orders are now */}
+      <div>
+        <div className="mb-1.5 text-[11px] font-semibold text-muted-foreground">ডেলিভারি অবস্থা</div>
+        <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4 lg:grid-cols-8">
+          {CAMPAIGN_STAGES.map((g) => {
+            const v = st(g.key);
+            const parts = g.statuses
+              .map((s) => [s, data.byStatus[s]?.n ?? 0] as const)
+              .filter(([, n]) => n > 0);
+            return (
+              <div
+                key={g.key}
+                className={cn("rounded-lg border bg-card px-2.5 py-1.5", v.n === 0 && "opacity-50")}
+                style={{ borderLeft: `3px solid ${g.tone}` }}
+                title={parts.map(([s, n]) => `${statusBadge(s).label}: ${n}`).join("\n") || undefined}
+              >
+                <div className="truncate text-[10.5px] text-muted-foreground">{g.label}</div>
+                <div className="flex items-baseline gap-1.5">
+                  <span className="text-[16px] font-bold tabular-nums">{v.n}</span>
+                  {v.n > 0 && (
+                    <span className="truncate text-[10px] tabular-nums text-muted-foreground">
+                      {tk(v.value)}
+                    </span>
+                  )}
+                </div>
+                {parts.length > 1 && (
+                  <div className="truncate text-[9.5px] text-muted-foreground">
+                    {parts.map(([s, n]) => `${statusBadge(s).label} ${n}`).join(" · ")}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+        {otherStatuses.length > 0 && (
+          <div className="mt-1.5 text-[10.5px] text-muted-foreground">
+            অন্যান্য: {otherStatuses.map(([k, v]) => `${statusBadge(k).label} ${v.n}`).join(" · ")}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
 
 type WebOrderRow = {
   id: string;
@@ -882,14 +1041,42 @@ function _WebOrdersPageBody() {
         applyBrandScope(
           supabase
             .from("orders")
-            .select("id,created_at,web_status,total,mkt_order_attributions!inner(utm_campaign)")
+            .select("id,created_at,status,web_status,total,mkt_order_attributions!inner(utm_campaign)")
             .eq("mkt_order_attributions.utm_campaign" as never, campaignId as never),
           brandIds,
         ).range(0, 9999),
         supabase.from("mkt_campaigns").select("name,status").eq("external_id" as never, campaignId as never).maybeSingle(),
       ]);
       if (ordersRes.error) throw ordersRes.error;
-      const list = (ordersRes.data ?? []) as Array<{ created_at: string; web_status: string | null; total: number | null }>;
+      const list = (ordersRes.data ?? []) as Array<{
+        created_at: string;
+        status: string | null;
+        web_status: string | null;
+        total: number | null;
+      }>;
+      const tally = (pick: (o: (typeof list)[number]) => string | null) => {
+        const m = new Map<string, { n: number; value: number }>();
+        for (const o of list) {
+          const k = pick(o) ?? "unknown";
+          const cur = m.get(k) ?? { n: 0, value: 0 };
+          cur.n += 1;
+          cur.value += Number(o.total ?? 0);
+          m.set(k, cur);
+        }
+        return m;
+      };
+      const byWeb = tally((o) => o.web_status);
+      const byStatus = tally((o) => o.status);
+      const groupOf = (st: string) =>
+        CAMPAIGN_STAGES.find((g) => g.statuses.includes(st))?.key ?? "other";
+      const byStage = new Map<string, { n: number; value: number }>();
+      for (const [st, v] of byStatus) {
+        const g = groupOf(st);
+        const cur = byStage.get(g) ?? { n: 0, value: 0 };
+        cur.n += v.n;
+        cur.value += v.value;
+        byStage.set(g, cur);
+      }
       const today = dhakaDay(new Date());
       const yesterday = dhakaDay(new Date(Date.now() - 86_400_000));
       const todays = list.filter((o) => dhakaDay(o.created_at) === today);
@@ -900,8 +1087,12 @@ function _WebOrdersPageBody() {
         todayValue: todays.reduce((a, o) => a + Number(o.total ?? 0), 0),
         yesterday: list.filter((o) => dhakaDay(o.created_at) === yesterday).length,
         total: list.length,
+        totalValue: list.reduce((a, o) => a + Number(o.total ?? 0), 0),
         confirmed: list.filter((o) => o.web_status === "complete").length,
         cancelled: list.filter((o) => o.web_status === "cancelled").length,
+        byWeb: Object.fromEntries(byWeb),
+        byStatus: Object.fromEntries(byStatus),
+        byStage: Object.fromEntries(byStage),
       };
     },
   });
@@ -1520,21 +1711,11 @@ function _WebOrdersPageBody() {
           ) : campaignStats.error ? (
             <div className="mt-2 text-xs text-rose-600">{(campaignStats.error as Error).message}</div>
           ) : campaignStats.data ? (
-            <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-5">
-              {[
-                { label: "আজ", value: campaignStats.data.today, sub: `৳${Math.round(campaignStats.data.todayValue).toLocaleString()}`, strong: true },
-                { label: "গতকাল", value: campaignStats.data.yesterday },
-                { label: "মোট অর্ডার", value: campaignStats.data.total },
-                { label: "Complete", value: campaignStats.data.confirmed },
-                { label: "Cancelled", value: campaignStats.data.cancelled },
-              ].map((k) => (
-                <div key={k.label} className={cn("rounded-xl border bg-card px-3 py-2", k.strong && "border-violet-500/40")}>
-                  <div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">{k.label}</div>
-                  <div className={cn("font-bold tabular-nums", k.strong ? "text-2xl text-violet-700" : "text-lg")}>{k.value}</div>
-                  {k.sub && <div className="text-[10px] tabular-nums text-muted-foreground">{k.sub}</div>}
-                </div>
-              ))}
-            </div>
+            <CampaignBreakdown
+              data={campaignStats.data}
+              activeTab={activeTab}
+              onTab={(k) => setActiveTab(k as typeof activeTab)}
+            />
           ) : null}
           {activeTab !== "all" && (
             <button
