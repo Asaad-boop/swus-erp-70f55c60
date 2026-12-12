@@ -143,8 +143,31 @@ export function ContactPanel({
 
       <div className="ib-scroll min-h-0 flex-1 space-y-6 overflow-y-auto px-4 py-5">
         <div className="flex flex-col items-center text-center">
-          <ContactAvatar name={name} src={c.contact_avatar} platform={c.platform} size={72} />
-          <div className="mt-3 font-display text-[16px] font-semibold leading-tight">{name}</div>
+          {(() => {
+            // Click the photo or name to open the customer's profile / chat on Meta.
+            const link = profileLinks(c, channel)[0];
+            const inner = (
+              <>
+                <ContactAvatar name={name} src={c.contact_avatar} platform={c.platform} size={72} />
+                <div className="mt-3 font-display text-[16px] font-semibold leading-tight">
+                  {name}
+                </div>
+              </>
+            );
+            return link ? (
+              <a
+                href={link.url}
+                target="_blank"
+                rel="noreferrer"
+                title={link.label}
+                className="flex flex-col items-center rounded-xl px-2 py-1 transition hover:bg-[var(--ib-hover,var(--muted))]"
+              >
+                {inner}
+              </a>
+            ) : (
+              inner
+            );
+          })()}
           {c.contact_username && (
             <div className="mt-0.5 text-[12.5px] text-[var(--ib-ink-2,inherit)]">
               @{c.contact_username}
